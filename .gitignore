@@ -1,0 +1,7 @@
+# Local notes & OS artifacts
+SUMMARY.md
+.DS_Store
+Thumbs.db
+*.log
+*.dll
+*.o
