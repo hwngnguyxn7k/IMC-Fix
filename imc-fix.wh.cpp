@@ -2,7 +2,7 @@
 // @id              imc-fix
 // @name            IMC Fix
 // @description     Dynamic island-like media controls for the Windows 11 taskbar.
-// @version         1.2.3
+// @version         1.3.0
 // @author          hwngnguyxn7k
 // @github          https://github.com/hwngnguyxn7k
 // @license         MIT
@@ -1314,10 +1314,20 @@ std::chrono::steady_clock::time_point g_pendingNavigationValidationTime{};
 [[clang::no_destroy]] Border g_popupXamlProgressHighlight = nullptr;
 [[clang::no_destroy]] Border g_popupXamlProgressHitTarget = nullptr;
 [[clang::no_destroy]] TextBlock g_popupXamlVolIcon = nullptr;
+[[clang::no_destroy]] TextBlock g_popupXamlVolMaxIcon = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolTrack = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolFill = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolMuteHit = nullptr;
+[[clang::no_destroy]] Border g_popupXamlVolMaxHit = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolSliderHit = nullptr;
+[[clang::no_destroy]] StackPanel g_popupXamlVizHost = nullptr;
+[[clang::no_destroy]] std::array<Border, 6> g_popupXamlVizBars{
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+double g_popupVizBarHeights[6] = {4.0, 6.0, 8.5, 6.5, 5.0, 4.0};
+double g_popupVizPhase = 0.0;
+double g_popupVizSmoothedPeak = 0.0;
+std::chrono::steady_clock::time_point g_popupVizLastPeakPoll{};
+std::chrono::steady_clock::time_point g_popupVizLastFrame{};
 bool g_popupVolDragging = false;
 float g_popupVolLevel = 0.5f;
 bool g_popupVolMuted = false;
@@ -1424,9 +1434,7 @@ void ToggleSystemAudioMute() {
 
 const wchar_t* PopupVolumeGlyph(float vol, bool muted) {
     if (muted || vol <= 0.005f) return L"\uE74F";
-    if (vol < 0.34f) return L"\uE993";
-    if (vol < 0.67f) return L"\uE994";
-    return L"\uE995";
+    return L"\uE992";
 }
 
 void SyncPopupVolumeVisuals() {
@@ -1440,6 +1448,54 @@ void SyncPopupVolumeVisuals() {
             g_popupXamlVolFill.Width(std::max(0.0, fillW));
         }
     }
+}
+
+void UpdatePopupVisualizerBars(bool playing) {
+    if (!g_popupXamlVizHost || !g_popupXamlVizBars[0]) return;
+    try {
+        auto now = std::chrono::steady_clock::now();
+        double dt = 1.0 / 60.0;
+        if (g_popupVizLastFrame.time_since_epoch().count() != 0) {
+            dt = std::chrono::duration<double>(now - g_popupVizLastFrame).count();
+        }
+        g_popupVizLastFrame = now;
+        dt = std::clamp(dt, 0.001, 0.05);
+
+        if (playing) {
+            if (g_popupVizLastPeakPoll.time_since_epoch().count() == 0 ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - g_popupVizLastPeakPoll).count() >= 33) {
+                g_popupVizLastPeakPoll = now;
+                double rawPeak = static_cast<double>(GetSystemAudioPeak());
+                double shaped = std::pow(std::clamp(rawPeak * 1.45, 0.0, 1.0), 0.72);
+                g_popupVizSmoothedPeak = g_popupVizSmoothedPeak * 0.42 + shaped * 0.58;
+            }
+            g_popupVizPhase += dt * 8.2;
+        } else {
+            g_popupVizSmoothedPeak *= std::exp(-10.0 * dt);
+        }
+
+        double maxBarH = g_settings.compact ? 18.0 : 22.0;
+        double minBarH = g_settings.compact ? 3.5 : 4.0;
+        constexpr double kRestHeights[6] = {4.0, 6.0, 8.5, 6.5, 5.0, 4.0};
+        constexpr double kWeights[6] = {0.38, 0.74, 1.00, 0.86, 0.60, 0.36};
+        constexpr double kFreqs[6] = {1.15, 1.42, 0.95, 1.55, 1.25, 0.88};
+        constexpr double kOffsets[6] = {0.0, 1.3, 2.6, 3.9, 5.1, 0.7};
+        double lerp = 1.0 - std::exp(-18.0 * dt);
+
+        for (int i = 0; i < 6; ++i) {
+            double target = g_settings.compact ? kRestHeights[i] * 0.82 : kRestHeights[i];
+            if (playing) {
+                double wave = 0.5 + 0.5 * std::sin(g_popupVizPhase * kFreqs[i] + kOffsets[i]);
+                double energy = g_popupVizSmoothedPeak > 0.03 ? g_popupVizSmoothedPeak : 0.30;
+                target = minBarH + (maxBarH - minBarH) *
+                         std::clamp(energy * (0.40 + 0.60 * wave) * kWeights[i], 0.08, 1.0);
+            }
+            g_popupVizBarHeights[i] += (target - g_popupVizBarHeights[i]) * lerp;
+            if (g_popupXamlVizBars[i]) {
+                g_popupXamlVizBars[i].Height(std::clamp(g_popupVizBarHeights[i], 3.0, maxBarH));
+            }
+        }
+    } catch (...) {}
 }
 
 [[clang::no_destroy]] std::array<Border, 3> g_vizBars{nullptr, nullptr, nullptr};
@@ -7843,68 +7899,69 @@ void CalculatePopupFinalLayout(RECT const& finalRect,
     int finalWidth = surfaceRect.right - surfaceRect.left;
 
     if (g_settings.compact) {
-        cardRect=surfaceRect;
-        // 8-DIP grid: identity group, then a tightly paired timeline/action group.
-        constexpr int inset=16,artSize=56;
-        int left=cardRect.left+inset,right=cardRect.right-inset;
-        artRect={left,cardRect.top+inset,left+artSize,cardRect.top+inset+artSize};
-        int textLeft=artRect.right+12;
-        titleRect={textLeft,cardRect.top+22,right,cardRect.top+46};
-        artistRect={textLeft,cardRect.top+46,right,cardRect.top+66};
-        int timeWidth=static_cast<int>(std::ceil(FormatMediaTime(SnapshotMediaProgress().durationTicks).size()*6.5/4))*4;
-        timeWidth=std::max(28,timeWidth);
-        progressRect={left+timeWidth+8,cardRect.top+94,right-timeWidth-8,cardRect.top+98};
-        elapsedRect={left,cardRect.top+88,left+timeWidth,cardRect.top+104};
-        durationRect={right-timeWidth,cardRect.top+88,right,cardRect.top+104};
-        controlsRect={left,cardRect.bottom-82,right,cardRect.bottom-38};
+        cardRect = surfaceRect;
+        // Proportional compact version of the iOS Fullsize card layout.
+        constexpr int inset = 16, artSize = 56, vizReserve = 30;
+        int left = cardRect.left + inset, right = cardRect.right - inset;
+        artRect = {left, cardRect.top + inset, left + artSize, cardRect.top + inset + artSize};
+        int textLeft = artRect.right + 12;
+        int textRight = std::max(textLeft + 40, right - vizReserve);
+        titleRect = {textLeft, cardRect.top + 22, textRight, cardRect.top + 46};
+        artistRect = {textLeft, cardRect.top + 46, textRight, cardRect.top + 66};
+        progressRect = {left, cardRect.top + 84, right, cardRect.top + 88};
+        elapsedRect = {left, cardRect.top + 91, left + 64, cardRect.top + 107};
+        durationRect = {right - 64, cardRect.top + 91, right, cardRect.top + 107};
+        controlsRect = {left, cardRect.bottom - 74, right, cardRect.bottom - 34};
         return;
     }
 
     int targetArt = PopupTargetArtSize(finalRect.right - finalRect.left,
                                        finalRect.bottom - finalRect.top);
     int artLeft = surfaceRect.left + (finalWidth - targetArt) / 2;
+    int artCardGap = 10;
     if (g_popupOpensDown) {
         int cardTop = surfaceRect.top + PopupSurfaceGap();
         cardRect = {artLeft, cardTop, artLeft + targetArt,
                     cardTop + kPopupCardHeight};
 
-        int artTop = cardRect.bottom + PopupArtCardGap();
+        int artTop = cardRect.bottom + artCardGap;
         artRect = {artLeft, artTop, artLeft + targetArt, artTop + targetArt};
     } else {
         int artTop = surfaceRect.top + PopupSurfaceGap();
         artRect = {artLeft, artTop, artLeft + targetArt, artTop + targetArt};
 
-        int cardTop = artRect.bottom + PopupArtCardGap();
+        int cardTop = artRect.bottom + artCardGap;
         cardRect = {artRect.left, cardTop, artRect.right,
                     cardTop + kPopupCardHeight};
     }
 
-    int contentLeft = cardRect.left + kPopupCardInnerPadding;
-    int contentRight = cardRect.right - kPopupCardInnerPadding;
+    int contentLeft = cardRect.left + 4;
+    int contentRight = cardRect.right - 4;
+    int textRight = std::max(contentLeft + 60, contentRight - 36);
     titleRect = {contentLeft,
-                 cardRect.top + kPopupTextTopPadding,
-                 contentRight,
-                 cardRect.top + kPopupTextTopPadding + 24};
+                 cardRect.top + 6,
+                 textRight,
+                 cardRect.top + 30};
     artistRect = {contentLeft,
-                  cardRect.top + kPopupTextTopPadding + kPopupTextLineGap,
-                  contentRight,
-                  cardRect.top + kPopupTextTopPadding + kPopupTextLineGap + 21};
+                  cardRect.top + 29,
+                  textRight,
+                  cardRect.top + 50};
     progressRect = {contentLeft,
-                    cardRect.top + 67,
+                    cardRect.top + 62,
                     contentRight,
-                    cardRect.top + 71};
+                    cardRect.top + 66};
     elapsedRect = {contentLeft,
-                   cardRect.top + 73,
+                   cardRect.top + 70,
                    contentLeft + 78,
-                   cardRect.top + 73 + kPopupTimeTextHeight};
+                   cardRect.top + 70 + kPopupTimeTextHeight};
     durationRect = {contentRight - 78,
-                    cardRect.top + 73,
+                    cardRect.top + 70,
                     contentRight,
-                    cardRect.top + 73 + kPopupTimeTextHeight};
+                    cardRect.top + 70 + kPopupTimeTextHeight};
     controlsRect = {contentLeft,
                     cardRect.top + 94,
                     contentRight,
-                    cardRect.bottom - 38};
+                    cardRect.bottom - 34};
 }
 
 RECT UnionPopupRects(RECT const& a, RECT const& b) {
@@ -8504,19 +8561,19 @@ void UpdatePopupTransportButtonGlyph(Border const& surface, bool playing) {
 }
 
 double PopupControlsWidth() {
-    return g_settings.compact ? 150.0 : 126.0;
+    return g_settings.compact ? 148.0 : 154.0;
 }
 
 double PopupControlsHeight() {
-    return g_settings.compact ? 42.0 : 38.0;
+    return g_settings.compact ? 40.0 : 42.0;
 }
 
 double PopupButtonWidth() {
-    return g_settings.compact ? 42.0 : 38.0;
+    return g_settings.compact ? 40.0 : 42.0;
 }
 
 double PopupButtonHeight() {
-    return g_settings.compact ? 42.0 : 38.0;
+    return g_settings.compact ? 40.0 : 42.0;
 }
 
 double PopupButtonTop() {
@@ -8524,7 +8581,7 @@ double PopupButtonTop() {
 }
 
 double PopupButtonLeft(int index) {
-    return g_settings.compact ? 54.0 * static_cast<double>(index) : 2.0 + 42.0 * static_cast<double>(index);
+    return g_settings.compact ? 54.0 * static_cast<double>(index) : 56.0 * static_cast<double>(index);
 }
 
 mediax::Brush PopupButtonHoverBrush(bool dark) {
@@ -9336,13 +9393,63 @@ void CommitPlaybackGlyphAtExtreme(DynamicTransportButtonMotion const* motion) {
     }
 }
 
+void ApplySideSolidTransportGlyph(shapes::Path const& path, int direction, bool playing) {
+    if (!path) return;
+    int state = direction != 0 ? direction : (playing ? 3 : 2);
+    if (auto tag = path.Tag()) {
+        if (auto existing = tag.try_as<int>(); existing && *existing == state) {
+            return;
+        }
+    }
+    mediax::PathGeometry geometry;
+    auto polygon = [&](std::initializer_list<winrt::Windows::Foundation::Point> pts) {
+        mediax::PathFigure figure;
+        bool first = true;
+        for (auto pt : pts) {
+            if (first) {
+                figure.StartPoint(pt);
+                first = false;
+            } else {
+                mediax::LineSegment seg;
+                seg.Point(pt);
+                figure.Segments().Append(seg);
+            }
+        }
+        figure.IsClosed(true);
+        figure.IsFilled(true);
+        geometry.Figures().Append(figure);
+    };
+    if (state == -1) {
+        polygon({{2, 3}, {5, 3}, {5, 19}, {2, 19}});
+        polygon({{19, 3}, {19, 19}, {6, 11}});
+    } else if (state == 1) {
+        polygon({{17, 3}, {20, 3}, {20, 19}, {17, 19}});
+        polygon({{3, 3}, {16, 11}, {3, 19}});
+    } else if (playing) {
+        polygon({{4, 2}, {9, 2}, {9, 20}, {4, 20}});
+        polygon({{13, 2}, {18, 2}, {18, 20}, {13, 20}});
+    } else {
+        polygon({{5, 2}, {20, 11}, {5, 20}});
+    }
+    path.Data(geometry);
+    path.Tag(winrt::box_value(state));
+}
+
 void PaintPlaybackGlyph(bool playing) {
     if (g_playerGrid) {
         for (auto const* name : {L"Island_Play", L"Island_TransportPlay"}) {
             if (auto element = FindChildByName(g_playerGrid, name)) {
                 TextBlock icon{nullptr};
                 if (auto button = element.try_as<Button>()) icon = button.Content().try_as<TextBlock>();
-                else if (auto border = element.try_as<Border>()) icon = border.Child().try_as<TextBlock>();
+                else if (auto border = element.try_as<Border>()) {
+                    if (auto vb = border.Child().try_as<controls::Viewbox>()) {
+                        if (auto path = vb.Child().try_as<shapes::Path>()) {
+                            ApplySideSolidTransportGlyph(path, 0, playing);
+                        }
+                    } else {
+                        icon = border.Child().try_as<TextBlock>();
+                    }
+                }
                 if (icon) icon.Text(playing ? L"\uE769" : L"\uE768");
             }
         }
@@ -10430,11 +10537,16 @@ void ResetPopupXamlElementState() {
     g_popupXamlProgressHighlight = nullptr;
     g_popupXamlProgressHitTarget = nullptr;
     g_popupXamlVolIcon = nullptr;
+    g_popupXamlVolMaxIcon = nullptr;
     g_popupXamlVolTrack = nullptr;
     g_popupXamlVolFill = nullptr;
     g_popupXamlVolMuteHit = nullptr;
+    g_popupXamlVolMaxHit = nullptr;
     g_popupXamlVolSliderHit = nullptr;
     g_popupVolDragging = false;
+    g_popupXamlVizHost = nullptr;
+    for (auto& bar : g_popupXamlVizBars) bar = nullptr;
+    g_popupVizLastFrame = {};
     g_popupXamlProgressGlowMask = nullptr;
     g_popupXamlProgressGlowClip = nullptr;
     g_popupXamlProgressGlowHalo = nullptr;
@@ -11076,27 +11188,57 @@ bool InitializePopupXamlHost(HWND hwnd) {
 
         TextBlock volIcon;
         volIcon.FontFamily(mediax::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
-        volIcon.FontSize(13.0);
-        volIcon.Text(L"\uE995");
+        volIcon.FontSize(12.0);
+        volIcon.Text(L"\uE992");
         volIcon.TextAlignment(xaml::TextAlignment::Center);
         volIcon.VerticalAlignment(VerticalAlignment::Center);
         volIcon.IsHitTestVisible(false);
         volIcon.Visibility(Visibility::Collapsed);
         playbackContent.Children().Append(volIcon);
 
+        TextBlock volMaxIcon;
+        volMaxIcon.FontFamily(mediax::FontFamily(L"Segoe Fluent Icons, Segoe MDL2 Assets"));
+        volMaxIcon.FontSize(12.5);
+        volMaxIcon.Text(L"\uE995");
+        volMaxIcon.TextAlignment(xaml::TextAlignment::Center);
+        volMaxIcon.VerticalAlignment(VerticalAlignment::Center);
+        volMaxIcon.IsHitTestVisible(false);
+        volMaxIcon.Visibility(Visibility::Collapsed);
+        playbackContent.Children().Append(volMaxIcon);
+
         Border volTrack;
-        volTrack.Height(4.5);
-        volTrack.CornerRadius({2.25, 2.25, 2.25, 2.25});
+        volTrack.Height(6.0);
+        volTrack.CornerRadius({3.0, 3.0, 3.0, 3.0});
         volTrack.IsHitTestVisible(false);
         volTrack.Visibility(Visibility::Collapsed);
         playbackContent.Children().Append(volTrack);
 
         Border volFill;
-        volFill.Height(4.5);
-        volFill.CornerRadius({2.25, 2.25, 2.25, 2.25});
+        volFill.Height(6.0);
+        volFill.CornerRadius({3.0, 3.0, 3.0, 3.0});
         volFill.IsHitTestVisible(false);
         volFill.Visibility(Visibility::Collapsed);
         playbackContent.Children().Append(volFill);
+
+        StackPanel vizHost;
+        vizHost.Orientation(controls::Orientation::Horizontal);
+        vizHost.HorizontalAlignment(HorizontalAlignment::Center);
+        vizHost.VerticalAlignment(VerticalAlignment::Center);
+        vizHost.IsHitTestVisible(false);
+        vizHost.Visibility(Visibility::Collapsed);
+        std::array<Border, 6> vizBars{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        for (int i = 0; i < 6; ++i) {
+            Border bar;
+            bar.Width(2.8);
+            bar.Height(6.0);
+            bar.CornerRadius({1.4, 1.4, 1.4, 1.4});
+            bar.VerticalAlignment(VerticalAlignment::Center);
+            bar.Margin({i == 0 ? 0.0 : 2.2, 0.0, 0.0, 0.0});
+            bar.IsHitTestVisible(false);
+            vizHost.Children().Append(bar);
+            vizBars[i] = bar;
+        }
+        playbackContent.Children().Append(vizHost);
 
         Border volMuteHit;
         volMuteHit.Background(Brush(Color(0, 0, 0, 0)));
@@ -11110,6 +11252,23 @@ bool InitializePopupXamlHost(HWND hwnd) {
             } catch (...) {}
         });
         inputCanvas.Children().Append(volMuteHit);
+
+        Border volMaxHit;
+        volMaxHit.Background(Brush(Color(0, 0, 0, 0)));
+        volMaxHit.Visibility(Visibility::Collapsed);
+        volMaxHit.PointerPressed([](auto const&, input::PointerRoutedEventArgs const& e) {
+            try {
+                if (PopupProgress() < 0.75) return;
+                if (g_popupVolMuted) {
+                    ToggleSystemAudioMute();
+                } else {
+                    SetSystemAudioVolume(static_cast<float>(Clamp(g_popupVolLevel + 0.1f, 0.0f, 1.0f)));
+                }
+                SyncPopupVolumeVisuals();
+                e.Handled(true);
+            } catch (...) {}
+        });
+        inputCanvas.Children().Append(volMaxHit);
 
         Border volSliderHit;
         volSliderHit.Background(Brush(Color(0, 0, 0, 0)));
@@ -11210,10 +11369,14 @@ bool InitializePopupXamlHost(HWND hwnd) {
         g_popupXamlProgressHighlight = progressHighlight;
         g_popupXamlProgressHitTarget = progressHitTarget;
         g_popupXamlVolIcon = volIcon;
+        g_popupXamlVolMaxIcon = volMaxIcon;
         g_popupXamlVolTrack = volTrack;
         g_popupXamlVolFill = volFill;
         g_popupXamlVolMuteHit = volMuteHit;
+        g_popupXamlVolMaxHit = volMaxHit;
         g_popupXamlVolSliderHit = volSliderHit;
+        g_popupXamlVizHost = vizHost;
+        g_popupXamlVizBars = vizBars;
         g_popupXamlProgressGlowMask = progressGlowMask;
         g_popupXamlProgressGlowClip = progressGlowClip;
         g_popupXamlProgressGlowHalo = progressGlowHalo;
@@ -11986,15 +12149,16 @@ void UpdatePopupXamlVisuals() {
         double panelHeight =
             std::max<double>(1.0, cardScreen.bottom - cardScreen.top);
         if (auto panelFill = PopupPanelG2PathAt(0)) {
-            panelFill.Opacity(g_settings.compact&&!IsLiquidGlassMaterial()&&!IsTransparentMaterial()?0.0:1.0);
+            panelFill.Opacity(0.0);
             UpdatePopupG2ContinuousPath(
                 panelFill, panelWidth, panelHeight, panelRadius, 0);
         }
         if(g_popupXamlPanelPointerLight) {
+            g_popupXamlPanelPointerLight.Opacity(0.0);
             UpdatePopupG2ContinuousPath(g_popupXamlPanelPointerLight,panelWidth,panelHeight,panelRadius,0);
         }
         if (auto panelOutline = PopupPanelG2PathAt(1)) {
-            panelOutline.Opacity(g_settings.compact&&!IsLiquidGlassMaterial()?0.0:1.0);
+            panelOutline.Opacity(0.0);
             // Use identical math and parameters, but keep a separate XAML
             // Geometry instance. Sharing one DependencyObject across two
             // Path.Data properties can abort the first popup layout.
@@ -12004,7 +12168,7 @@ void UpdatePopupXamlVisuals() {
         if (auto outerRim = PopupPanelG2PathAt(2)) {
             UpdatePopupG2ContinuousPath(outerRim, panelWidth+1.0, panelHeight+1.0,
                                         panelRadius+0.5, 2);
-            outerRim.Visibility(IsTransparentBorderlessMaterial()||(g_settings.compact&&!IsLiquidGlassMaterial())?Visibility::Collapsed:Visibility::Visible);
+            outerRim.Visibility(Visibility::Collapsed);
             outerRim.Stroke(LiquidGlassFresnelOuterRimBrush());
         }
     } catch (winrt::hresult_error const& error) {
@@ -12512,6 +12676,35 @@ void UpdatePopupXamlVisuals() {
         }
     }
 
+    if (g_popupXamlVizHost && g_popupXamlVizBars[0]) {
+        bool lightFg = PopupUsesLightForeground();
+        auto vis = showControls ? Visibility::Visible : Visibility::Collapsed;
+        double barW = g_settings.compact ? 2.2 : 2.8;
+        double barGap = g_settings.compact ? 1.8 : 2.2;
+        double hostW = barW * 6.0 + barGap * 5.0;
+        double hostH = g_settings.compact ? 20.0 : 24.0;
+        double rowRight = (g_settings.compact ? targetCard.right - 16 : targetCard.right - 4) - popupScreen.left;
+        double rowCenterY = (static_cast<double>(targetTitle.top + targetArtist.bottom) * 0.5) - popupScreen.top;
+        double vizLeft = LerpDouble(sourceCenterX - hostW * 0.5, rowRight - hostW, controlsProgress);
+        double vizTop = LerpDouble(sourceCenterY - hostH * 0.5, rowCenterY - hostH * 0.5, controlsProgress);
+        g_popupXamlVizHost.Visibility(vis);
+        g_popupXamlVizHost.Opacity(controlsOpacity * 0.94);
+        SetElementSizeIfChanged(g_popupXamlVizHost, hostW, hostH, 0.001);
+        SetCanvasPositionIfChanged(g_popupXamlVizHost, vizLeft, vizTop, 0.001);
+        auto barBrush = Brush(lightFg ? Color(0xF2, 0xFF, 0xFF, 0xFF) : Color(0xE6, 0x18, 0x18, 0x1B));
+        for (int i = 0; i < 6; ++i) {
+            if (g_popupXamlVizBars[i]) {
+                g_popupXamlVizBars[i].Width(barW);
+                g_popupXamlVizBars[i].CornerRadius({barW * 0.5, barW * 0.5, barW * 0.5, barW * 0.5});
+                g_popupXamlVizBars[i].Margin({i == 0 ? 0.0 : barGap, 0.0, 0.0, 0.0});
+                g_popupXamlVizBars[i].Background(barBrush);
+            }
+        }
+        if (showControls) {
+            UpdatePopupVisualizerBars(SnapshotMediaProgress().isPlaying);
+        }
+    }
+
     if (g_popupXamlVolTrack && g_popupXamlVolFill && g_popupXamlVolIcon) {
         auto volNow = std::chrono::steady_clock::now();
         if (!g_popupVolDragging &&
@@ -12522,45 +12715,66 @@ void UpdatePopupXamlVisuals() {
         }
         bool lightFg = PopupUsesLightForeground();
         RECT volSource{sourceCenterX - 10, sourceCenterY - 2, sourceCenterX + 10, sourceCenterY + 2};
-        RECT volTarget{targetControls.left, targetCard.bottom - 30, targetControls.right, targetCard.bottom - 10};
+        RECT volTarget{targetControls.left, targetCard.bottom - 26, targetControls.right, targetCard.bottom - 6};
         RECT volScreen = lerpRect(volSource, volTarget, controlsProgress);
         double volLeft = volScreen.left - popupScreen.left;
         double volTop = volScreen.top - popupScreen.top;
         double volTotalW = std::max<double>(1.0, volScreen.right - volScreen.left);
         double volRowH = std::max<double>(16.0, volScreen.bottom - volScreen.top);
-        double iconW = 20.0;
-        double trackLeft = volLeft + iconW + 6.0;
-        double trackW = std::max(8.0, volTotalW - iconW - 6.0);
-        double trackTop = volTop + (volRowH - 4.5) * 0.5;
+        double trackH = g_settings.compact ? 5.0 : 6.0;
+        double trackRadius = trackH * 0.5;
+        double iconW = g_settings.compact ? 16.0 : 18.0;
+        double iconGap = g_settings.compact ? 6.0 : 8.0;
+        double trackLeft = volLeft + iconW + iconGap;
+        double maxIconLeft = volLeft + volTotalW - iconW;
+        double trackW = std::max(12.0, volTotalW - (iconW + iconGap) * 2.0);
+        double trackTop = volTop + (volRowH - trackH) * 0.5;
         auto vis = showControls ? Visibility::Visible : Visibility::Collapsed;
+        auto iconBrush = Brush(lightFg ? Color(0x9E, 0xFF, 0xFF, 0xFF) : Color(0xA6, 0x18, 0x18, 0x1B));
 
         g_popupXamlVolIcon.Visibility(vis);
-        g_popupXamlVolIcon.Opacity(controlsOpacity * 0.88);
-        g_popupXamlVolIcon.Foreground(Brush(lightFg ? Color(0xEA, 0xFF, 0xFF, 0xFF) : Color(0xEA, 0x18, 0x18, 0x1B)));
+        g_popupXamlVolIcon.Opacity(controlsOpacity);
+        g_popupXamlVolIcon.Foreground(iconBrush);
         SetElementSizeIfChanged(g_popupXamlVolIcon, iconW, volRowH, 0.001);
         SetCanvasPositionIfChanged(g_popupXamlVolIcon, volLeft, volTop + 2.0, 0.001);
 
+        if (g_popupXamlVolMaxIcon) {
+            g_popupXamlVolMaxIcon.Visibility(vis);
+            g_popupXamlVolMaxIcon.Opacity(controlsOpacity);
+            g_popupXamlVolMaxIcon.Foreground(iconBrush);
+            SetElementSizeIfChanged(g_popupXamlVolMaxIcon, iconW, volRowH, 0.001);
+            SetCanvasPositionIfChanged(g_popupXamlVolMaxIcon, maxIconLeft, volTop + 2.0, 0.001);
+        }
+
         g_popupXamlVolTrack.Visibility(vis);
         g_popupXamlVolTrack.Opacity(controlsOpacity);
-        g_popupXamlVolTrack.Background(Brush(lightFg ? Color(0x36, 0xFF, 0xFF, 0xFF) : Color(0x28, 0x18, 0x18, 0x1B)));
-        SetElementSizeIfChanged(g_popupXamlVolTrack, trackW, 4.5, 0.001);
+        g_popupXamlVolTrack.CornerRadius({trackRadius, trackRadius, trackRadius, trackRadius});
+        g_popupXamlVolTrack.Background(Brush(lightFg ? Color(0x38, 0xFF, 0xFF, 0xFF) : Color(0x28, 0x18, 0x18, 0x1B)));
+        SetElementSizeIfChanged(g_popupXamlVolTrack, trackW, trackH, 0.001);
         SetCanvasPositionIfChanged(g_popupXamlVolTrack, trackLeft, trackTop, 0.001);
 
         g_popupXamlVolFill.Visibility(vis);
         g_popupXamlVolFill.Opacity(controlsOpacity);
-        g_popupXamlVolFill.Background(Brush(lightFg ? Color(0xE8, 0xFF, 0xFF, 0xFF) : Color(0xDC, 0x18, 0x18, 0x1B)));
+        g_popupXamlVolFill.Height(trackH);
+        g_popupXamlVolFill.CornerRadius({trackRadius, trackRadius, trackRadius, trackRadius});
+        g_popupXamlVolFill.Background(Brush(lightFg ? Color(0xF0, 0xFF, 0xFF, 0xFF) : Color(0xE0, 0x18, 0x18, 0x1B)));
         SetCanvasPositionIfChanged(g_popupXamlVolFill, trackLeft, trackTop, 0.001);
         SyncPopupVolumeVisuals();
 
         if (g_popupXamlVolMuteHit) {
             g_popupXamlVolMuteHit.Visibility(vis);
-            SetElementSizeIfChanged(g_popupXamlVolMuteHit, iconW + 4.0, volRowH + 4.0, 0.001);
-            SetCanvasPositionIfChanged(g_popupXamlVolMuteHit, volLeft - 2.0, volTop - 2.0, 0.001);
+            SetElementSizeIfChanged(g_popupXamlVolMuteHit, iconW + 6.0, volRowH + 4.0, 0.001);
+            SetCanvasPositionIfChanged(g_popupXamlVolMuteHit, volLeft - 3.0, volTop - 2.0, 0.001);
+        }
+        if (g_popupXamlVolMaxHit) {
+            g_popupXamlVolMaxHit.Visibility(vis);
+            SetElementSizeIfChanged(g_popupXamlVolMaxHit, iconW + 6.0, volRowH + 4.0, 0.001);
+            SetCanvasPositionIfChanged(g_popupXamlVolMaxHit, maxIconLeft - 3.0, volTop - 2.0, 0.001);
         }
         if (g_popupXamlVolSliderHit) {
             g_popupXamlVolSliderHit.Visibility(vis);
             SetElementSizeIfChanged(g_popupXamlVolSliderHit, trackW + 6.0, 22.0, 0.001);
-            SetCanvasPositionIfChanged(g_popupXamlVolSliderHit, trackLeft - 3.0, trackTop - 8.75, 0.001);
+            SetCanvasPositionIfChanged(g_popupXamlVolSliderHit, trackLeft - 3.0, trackTop - (22.0 - trackH) * 0.5, 0.001);
         }
     }
 
@@ -18086,11 +18300,16 @@ void DestroyExpandedPopup() {
     g_popupXamlProgressHighlight = nullptr;
     g_popupXamlProgressHitTarget = nullptr;
     g_popupXamlVolIcon = nullptr;
+    g_popupXamlVolMaxIcon = nullptr;
     g_popupXamlVolTrack = nullptr;
     g_popupXamlVolFill = nullptr;
     g_popupXamlVolMuteHit = nullptr;
+    g_popupXamlVolMaxHit = nullptr;
     g_popupXamlVolSliderHit = nullptr;
     g_popupVolDragging = false;
+    g_popupXamlVizHost = nullptr;
+    for (auto& bar : g_popupXamlVizBars) bar = nullptr;
+    g_popupVizLastFrame = {};
     g_popupXamlProgressGlowMask = nullptr;
     g_popupXamlProgressGlowClip = nullptr;
     g_popupXamlProgressGlowHalo = nullptr;
@@ -20144,7 +20363,11 @@ void ApplyExpandedState() {
                     button.Margin({0, 0, 0, 0});
                     button.CornerRadius({buttonSize * 0.5, buttonSize * 0.5,
                                          buttonSize * 0.5, buttonSize * 0.5});
-                    if (auto icon = button.Child().try_as<TextBlock>()) {
+                    if (auto vb = button.Child().try_as<controls::Viewbox>()) {
+                        double iconSize = Clamp(g_layout.compactHeight * 0.36, 12.0, 15.0);
+                        vb.Width(iconSize);
+                        vb.Height(iconSize);
+                    } else if (auto icon = button.Child().try_as<TextBlock>()) {
                         icon.FontSize(
                             Clamp(g_layout.compactHeight * 0.32, 11.5, 14.0));
                     }
@@ -20791,14 +21014,27 @@ Border MakeDynamicTransportButton(const wchar_t* name,
     transformGroup.Children().Append(buttonTranslate);
     button.RenderTransform(transformGroup);
 
-    TextBlock icon = MakeTextBlock(
-        L"", Clamp(g_layout.compactHeight * 0.32, 11.5, 14.0), true);
-    icon.FontFamily(mediax::FontFamily(L"Segoe Fluent Icons"));
-    icon.Text(glyph);
-    ConfigureSideNavigationIcon(icon, direction);
-    icon.HorizontalAlignment(HorizontalAlignment::Center);
-    icon.VerticalAlignment(VerticalAlignment::Center);
-    button.Child(icon);
+    double iconSize = Clamp(g_layout.compactHeight * 0.36, 12.0, 15.0);
+    controls::Viewbox iconHost;
+    iconHost.Width(iconSize);
+    iconHost.Height(iconSize);
+    iconHost.Stretch(mediax::Stretch::Uniform);
+    iconHost.HorizontalAlignment(HorizontalAlignment::Center);
+    iconHost.VerticalAlignment(VerticalAlignment::Center);
+    iconHost.IsHitTestVisible(false);
+
+    shapes::Path iconPath;
+    iconPath.Width(22.0);
+    iconPath.Height(22.0);
+    iconPath.Fill(Brush(CompactUsesLightForeground()
+                            ? Color(0xF2, 0xFF, 0xFF, 0xFF)
+                            : Color(0xF2, 0x18, 0x18, 0x1B)));
+    iconPath.StrokeLineJoin(mediax::PenLineJoin::Round);
+    iconPath.IsHitTestVisible(false);
+    ApplySideSolidTransportGlyph(iconPath, direction,
+                                 direction == 0 && SnapshotMediaProgress().isPlaying);
+    iconHost.Child(iconPath);
+    button.Child(iconHost);
     host.Child(button);
 
     if (motion) {
@@ -20934,10 +21170,15 @@ void UpdateButtonTheme(const wchar_t* name) {
         if (transportButton) {
             if (auto button = buttonFe.try_as<Border>()) {
                 button.Background(Brush(Color(0x00, 0x00, 0x00, 0x00)));
-                if (auto icon = button.Child().try_as<TextBlock>()) {
-                    icon.Foreground(Brush(
-                        lightForeground ? Color(0xF2, 0xFF, 0xFF, 0xFF)
-                             : Color(0xF2, 0x18, 0x18, 0x1B)));
+                auto fgBrush = Brush(
+                    lightForeground ? Color(0xF2, 0xFF, 0xFF, 0xFF)
+                                    : Color(0xF2, 0x18, 0x18, 0x1B));
+                if (auto vb = button.Child().try_as<controls::Viewbox>()) {
+                    if (auto path = vb.Child().try_as<shapes::Path>()) {
+                        path.Fill(fgBrush);
+                    }
+                } else if (auto icon = button.Child().try_as<TextBlock>()) {
+                    icon.Foreground(fgBrush);
                 }
             }
             return;
