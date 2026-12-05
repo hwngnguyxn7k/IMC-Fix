@@ -2,7 +2,7 @@
 // @id              imc-fix
 // @name            IMC Fix
 // @description     Dynamic island-like media controls for the Windows 11 taskbar.
-// @version         1.3.0
+// @version         1.3.1
 // @author          hwngnguyxn7k
 // @github          https://github.com/hwngnguyxn7k
 // @license         MIT
@@ -123,6 +123,17 @@ Brings a Dynamic Island-style media hub to the Windows 11 taskbar with active tr
 - Behavior:
   - HideWhenNoMedia: false
     $name: Hide when no media
+  - MediaSourceFilter: "prioritize_music"
+    $name: Media source filter
+    $description: "Choose which media sessions the island shows when multiple apps are active. 'Prioritize music apps' keeps your music player over browser videos/movies; 'Music apps only' hides browsers and video playback."
+    $options:
+    - "all": "All media"
+    - "prioritize_music": "Prioritize music apps"
+    - "music_only": "Music apps only"
+  - CustomMusicApps: ""
+    $name: Custom music apps (optional)
+    $description: "Comma-separated extra app names to treat as music apps (e.g. ytm-rs, aimp, dopamine). Common players (Spotify, Apple Music, ytm-rs, YouTube Music, Tidal, MusicBee, foobar2000, Zing MP3, Cider, etc.) are built in."
+    #! $hideIf: {Behavior.MediaSourceFilter: all}
   - PopupExpansionAlignment: "auto"
     $name: Expanded player direction
     $description: Automatic follows taskbar placement. Left/right bias anchors the player to the corresponding edge of the island; centered opens directly toward the desktop. On vertical taskbars, left/right bias means upper/lower bias. Screen edges can limit the final position.
@@ -318,6 +329,7 @@ extern "C" HRESULT __stdcall CreateDirect3D11DeviceFromDXGIDevice(
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.Media.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 
@@ -439,6 +451,8 @@ struct Settings {
     bool classicMorphScaleAnimation = false;
     std::wstring material = L"liquid_glass";
     bool allowScreenCapture = false;
+    std::wstring mediaSourceFilter = L"prioritize_music";
+    std::wstring customMusicApps;
 
     bool operator==(Settings const&) const = default;
 };
@@ -1547,27 +1561,28 @@ void OnVisualizerRendering(winrt::Windows::Foundation::IInspectable const&,
 
         double lerp = 1.0 - std::exp(-18.0 * dt);
         bool settled = !g_vizPlaying;
-        constexpr double kFreqs[3] = {1.0, 1.45, 0.82};
-        constexpr double kOffsets[3] = {0.0, 2.1, 4.2};
-        constexpr double kWeights[3] = {0.82, 1.0, 0.74};
+        constexpr double kRestHeights[3] = {3.5, 6.0, 3.5};
+        constexpr double kFreqs[3] = {1.15, 1.48, 0.92};
+        constexpr double kOffsets[3] = {0.0, 2.0, 4.1};
+        constexpr double kWeights[3] = {0.74, 1.0, 0.70};
 
         for (int i = 0; i < 3; ++i) {
-            double target = 3.0;
+            double target = kRestHeights[i];
             if (g_vizPlaying) {
                 double wave = 0.5 + 0.5 * std::sin(g_vizPhase * kFreqs[i] + kOffsets[i]);
-                double energy = g_vizSmoothedPeak > 0.03 ? g_vizSmoothedPeak : 0.28;
-                target = 3.0 + 13.0 * std::clamp(energy * (0.45 + 0.55 * wave) * kWeights[i], 0.05, 1.0);
+                double energy = g_vizSmoothedPeak > 0.03 ? g_vizSmoothedPeak : 0.30;
+                target = 3.5 + 12.5 * std::clamp(energy * (0.40 + 0.60 * wave) * kWeights[i], 0.08, 1.0);
             }
             g_vizBarHeights[i] += (target - g_vizBarHeights[i]) * lerp;
-            if (std::abs(g_vizBarHeights[i] - 3.0) > 0.15) settled = false;
+            if (std::abs(g_vizBarHeights[i] - kRestHeights[i]) > 0.15) settled = false;
             if (g_vizBars[i]) {
-                g_vizBars[i].Height(std::clamp(g_vizBarHeights[i], 2.5, 16.0));
+                g_vizBars[i].Height(std::clamp(g_vizBarHeights[i], 3.0, 16.0));
             }
         }
         if (settled) {
             for (int i = 0; i < 3; ++i) {
-                g_vizBarHeights[i] = 3.0;
-                if (g_vizBars[i]) g_vizBars[i].Height(3.0);
+                g_vizBarHeights[i] = kRestHeights[i];
+                if (g_vizBars[i]) g_vizBars[i].Height(kRestHeights[i]);
             }
             StopVisualizerRendering();
         }
@@ -3247,6 +3262,13 @@ Settings ReadSettings() {
     settings.marginLeft = Clamp(GetGroupedIntSetting(L"Main.MarginLeft"), 0, 48);
     settings.marginRight = Clamp(GetGroupedIntSetting(L"Main.MarginRight"), 0, 48);
     settings.hideWhenNoMedia = GetGroupedIntSetting(L"Main.HideWhenNoMedia") != 0;
+    settings.mediaSourceFilter = GetStringSetting(L"Behavior.MediaSourceFilter", L"prioritize_music");
+    if (settings.mediaSourceFilter != L"all" &&
+        settings.mediaSourceFilter != L"prioritize_music" &&
+        settings.mediaSourceFilter != L"music_only") {
+        settings.mediaSourceFilter = L"prioritize_music";
+    }
+    settings.customMusicApps = GetStringSetting(L"Behavior.CustomMusicApps", L"");
     settings.feedbackLighting = GetGroupedIntSetting(L"Main.FeedbackLighting") != 0;
     settings.compactIslandTint =
         Wh_GetIntSetting(L"Main.CompactIslandTint") != 0;
@@ -3876,6 +3898,65 @@ RequestMediaManagerWithTimeout(std::chrono::milliseconds timeout) {
     }
 }
 
+std::mutex g_mediaFilterMutex;
+std::wstring g_mediaFilterModeSnapshot = L"prioritize_music";
+std::wstring g_mediaFilterCustomAppsSnapshot;
+
+void UpdateMediaFilterSnapshot(Settings const& settings) {
+    std::lock_guard lock(g_mediaFilterMutex);
+    g_mediaFilterModeSnapshot = settings.mediaSourceFilter;
+    g_mediaFilterCustomAppsSnapshot = settings.customMusicApps;
+}
+
+std::wstring ToLowerCopy(std::wstring_view text) {
+    std::wstring out(text);
+    for (auto& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+bool MatchesMusicAppSource(std::wstring const& sourceId, std::wstring const& customApps) {
+    if (sourceId.empty()) return false;
+    std::wstring lower = ToLowerCopy(sourceId);
+    static constexpr std::wstring_view kBuiltInMusicApps[] = {
+        L"spotify", L"ytm-rs", L"youtube music", L"youtubemusic", L"youtube-music",
+        L"pear-desktop", L"th-ch", L"applemusic", L"apple music", L"itunes",
+        L"musicbee", L"foobar2000", L"aimp", L"cider", L"tidal", L"deezer",
+        L"soundcloud", L"zingmp3", L"zing mp3", L"nhaccuatui", L"cloudmusic",
+        L"qqmusic", L"kugou", L"kuwo", L"yesplaymusic", L"lx-music", L"feishin",
+        L"navidrome", L"plexamp", L"roon", L"audirvana", L"dopamine",
+        L"mediamonkey", L"winamp", L"clementine", L"strawberry", L"audacious",
+        L"qobuz", L"amazonmusic", L"amazon music", L"pandora", L"zunemusic",
+        L"groove"
+    };
+    for (auto token : kBuiltInMusicApps) {
+        if (lower.find(token) != std::wstring::npos) {
+            return true;
+        }
+    }
+    if (!customApps.empty()) {
+        std::wstring customLower = ToLowerCopy(customApps);
+        size_t pos = 0;
+        while (pos < customLower.size()) {
+            size_t sep = customLower.find_first_of(L",;\n", pos);
+            std::wstring_view part = (sep == std::wstring::npos)
+                ? std::wstring_view(customLower).substr(pos)
+                : std::wstring_view(customLower).substr(pos, sep - pos);
+            while (!part.empty() && (part.front() == L' ' || part.front() == L'\t' || part.front() == L'\r')) part.remove_prefix(1);
+            while (!part.empty() && (part.back() == L' ' || part.back() == L'\t' || part.back() == L'\r')) part.remove_suffix(1);
+            if (!part.empty() && lower.find(part) != std::wstring::npos) {
+                return true;
+            }
+            if (sep == std::wstring::npos) break;
+            pos = sep + 1;
+        }
+    }
+    return false;
+}
+
 gsm::GlobalSystemMediaTransportControlsSession SelectBestSession(
     gsm::GlobalSystemMediaTransportControlsSessionManager const& manager,
     bool* readFailed = nullptr) {
@@ -3886,21 +3967,52 @@ gsm::GlobalSystemMediaTransportControlsSession SelectBestSession(
             return nullptr;
         }
 
+        std::wstring filterMode;
+        std::wstring customApps;
+        {
+            std::lock_guard lock(g_mediaFilterMutex);
+            filterMode = g_mediaFilterModeSnapshot;
+            customApps = g_mediaFilterCustomAppsSnapshot;
+        }
+        bool musicOnly = (filterMode == L"music_only");
+        bool prioritizeMusic = (filterMode == L"prioritize_music");
+
         auto current = manager.GetCurrentSession();
         auto sessions = manager.GetSessions();
         gsm::GlobalSystemMediaTransportControlsSession best{nullptr};
-        int bestScore = -1;
+        int bestScore = -1000;
         auto metadataDeadline = std::chrono::steady_clock::now() +
                                 std::chrono::milliseconds(600);
         for (auto const& session : sessions) {
+            std::wstring sourceId;
+            try {
+                sourceId = std::wstring(session.SourceAppUserModelId());
+            } catch (...) {}
 
             bool isPlaying = false;
+            bool isVideoType = false;
+            bool isMusicType = false;
             try {
+                auto playbackInfo = session.GetPlaybackInfo();
                 isPlaying =
-                    session.GetPlaybackInfo().PlaybackStatus() ==
+                    playbackInfo.PlaybackStatus() ==
                     gsm::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                if (auto ptype = playbackInfo.PlaybackType()) {
+                    auto typeVal = ptype.Value();
+                    isVideoType = (typeVal == winrt::Windows::Media::MediaPlaybackType::Video);
+                    isMusicType = (typeVal == winrt::Windows::Media::MediaPlaybackType::Music);
+                }
             } catch (...) {
             }
+
+            bool isBrowser = LooksLikeBrowserMediaSource(sourceId);
+            bool isMusicSession = !isVideoType &&
+                (MatchesMusicAppSource(sourceId, customApps) || (isMusicType && !isBrowser));
+
+            if (musicOnly && !isMusicSession) {
+                continue;
+            }
+
             bool isCurrent = current &&
                 session.as<::IUnknown>().get() == current.as<::IUnknown>().get();
             // Empty browser sessions can keep reporting Playing indefinitely.
@@ -3923,10 +4035,20 @@ gsm::GlobalSystemMediaTransportControlsSession SelectBestSession(
             }
             int score = (hasMetadata ? 4 : 0) + (isPlaying ? 2 : 0) +
                         (isCurrent ? 1 : 0);
+            if (prioritizeMusic) {
+                if (isMusicSession) {
+                    score += isPlaying ? 16 : 8;
+                } else if (isVideoType) {
+                    score -= 8;
+                }
+            }
             if (score > bestScore) {
                 best = session;
                 bestScore = score;
             }
+        }
+        if (musicOnly) {
+            return best;
         }
         return best ? best : current;
     } catch (...) {
@@ -22134,9 +22256,9 @@ Grid BuildIslandGrid() {
     for (int i = 0; i < 3; ++i) {
         Border bar;
         bar.Width(2.2);
-        bar.Height(3.0);
+        bar.Height(i == 1 ? 6.0 : 3.5);
         bar.CornerRadius({1.1, 1.1, 1.1, 1.1});
-        bar.VerticalAlignment(VerticalAlignment::Bottom);
+        bar.VerticalAlignment(VerticalAlignment::Center);
         bar.Background(Brush(CompactUsesLightForeground()
                                  ? Color(0xDC, 0xFF, 0xFF, 0xFF)
                                  : Color(0xCC, 0x18, 0x18, 0x1B)));
@@ -24273,6 +24395,7 @@ BOOL Wh_ModInit() {
     g_mediaRefreshRequested = false;
     g_taskbarViewFallbackHooked = false;
     g_settings = ReadSettings();
+    UpdateMediaFilterSnapshot(g_settings);
 
     if (!HookTaskbarSymbols()) {
         Wh_Log(L"Taskbar.dll symbols unavailable; falling back to Taskbar.View.dll");
@@ -24411,10 +24534,12 @@ void Wh_ModSettingsChanged() {
     }
 
     Settings settings = ReadSettings();
+    UpdateMediaFilterSnapshot(settings);
     {
         std::lock_guard lock(g_pendingSettingsMutex);
         g_pendingSettings = std::move(settings);
     }
+    RequestMediaRefresh();
     ApplySettingsOnTaskbarThread();
     RequestMediaRefresh();
 }
