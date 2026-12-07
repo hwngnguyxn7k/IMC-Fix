@@ -1649,8 +1649,8 @@ void SyncPopupVolumeVisuals() {
     if (g_popupXamlVolPill && g_popupXamlVolText) {
         if (g_popupVolDragging && !std::isnan(trackW) && trackW > 0.0) {
             int pct = g_popupVolMuted ? 0 : static_cast<int>(std::lround(g_popupVolLevel * 100.0f));
-            g_popupXamlVolText.Text(winrt::hstring(std::to_wstring(pct) + L"%"));
-            constexpr double pillW = 36.0;
+            g_popupXamlVolText.Text(winrt::hstring(std::to_wstring(pct)));
+            constexpr double pillW = 30.0;
             constexpr double pillH = 20.0;
             double trackLeft = controls::Canvas::GetLeft(g_popupXamlVolTrack);
             double trackTop = controls::Canvas::GetTop(g_popupXamlVolTrack);
@@ -11007,7 +11007,7 @@ bool InitializePopupXamlHost(HWND hwnd) {
         playbackContent.Children().Append(volFill);
 
         Border volPill;
-        volPill.Width(36.0);
+        volPill.Width(30.0);
         volPill.Height(20.0);
         volPill.CornerRadius({10.0, 10.0, 10.0, 10.0});
         volPill.IsHitTestVisible(false);
@@ -12373,11 +12373,16 @@ void UpdatePopupXamlVisuals() {
         g_popupXamlVolFill.Background(Brush(lightFg ? Color(0xF0, 0xFF, 0xFF, 0xFF) : Color(0xE0, 0x18, 0x18, 0x1B)));
         SetCanvasPositionIfChanged(g_popupXamlVolFill, trackLeft, trackTop, 0.001);
         if (g_popupXamlVolPill && g_popupXamlVolText) {
-            g_popupXamlVolPill.Background(Brush(lightFg ? Color(0xD8, 0x18, 0x18, 0x1C) : Color(0xE6, 0xFF, 0xFF, 0xFF)));
-            g_popupXamlVolPill.BorderBrush(Brush(lightFg ? Color(0x38, 0xFF, 0xFF, 0xFF) : Color(0x28, 0x00, 0x00, 0x00)));
+            auto textColor = PopupPrimaryTextColor();
+            auto borderColor = textColor;
+            borderColor.A = 0x38;
+            auto pillBg = PopupControlCardColor();
+            pillBg.A = static_cast<BYTE>(std::max<int>(pillBg.A, lightFg ? 0xC8 : 0xD8));
+            g_popupXamlVolPill.Background(Brush(pillBg));
+            g_popupXamlVolPill.BorderBrush(Brush(borderColor));
             g_popupXamlVolPill.BorderThickness({1.0, 1.0, 1.0, 1.0});
             g_popupXamlVolPill.Opacity(controlsOpacity);
-            g_popupXamlVolText.Foreground(Brush(lightFg ? Color(0xFF, 0xFF, 0xFF, 0xFF) : Color(0xFF, 0x18, 0x18, 0x1B)));
+            g_popupXamlVolText.Foreground(Brush(textColor));
         }
         SyncPopupVolumeVisuals();
 
