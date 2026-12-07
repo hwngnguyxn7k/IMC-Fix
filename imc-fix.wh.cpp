@@ -1293,6 +1293,8 @@ std::chrono::steady_clock::time_point g_pendingNavigationValidationTime{};
 [[clang::no_destroy]] Border g_popupXamlVolMuteHit = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolMaxHit = nullptr;
 [[clang::no_destroy]] Border g_popupXamlVolSliderHit = nullptr;
+[[clang::no_destroy]] Border g_popupXamlVolPill = nullptr;
+[[clang::no_destroy]] TextBlock g_popupXamlVolText = nullptr;
 [[clang::no_destroy]] StackPanel g_popupXamlVizHost = nullptr;
 [[clang::no_destroy]] std::array<Border, 6> g_popupXamlVizBars{
     nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -1635,11 +1637,33 @@ void SyncPopupVolumeVisuals() {
     if (g_popupXamlVolIcon) {
         g_popupXamlVolIcon.Text(PopupVolumeGlyph(g_popupVolLevel, g_popupVolMuted));
     }
+    double trackW = 0.0;
+    double fillW = 0.0;
     if (g_popupXamlVolFill && g_popupXamlVolTrack) {
-        double trackW = g_popupXamlVolTrack.Width();
+        trackW = g_popupXamlVolTrack.Width();
         if (!std::isnan(trackW) && trackW > 0.0) {
-            double fillW = g_popupVolMuted ? 0.0 : trackW * static_cast<double>(g_popupVolLevel);
+            fillW = g_popupVolMuted ? 0.0 : trackW * static_cast<double>(g_popupVolLevel);
             g_popupXamlVolFill.Width(std::max(0.0, fillW));
+        }
+    }
+    if (g_popupXamlVolPill && g_popupXamlVolText) {
+        if (g_popupVolDragging && !std::isnan(trackW) && trackW > 0.0) {
+            int pct = g_popupVolMuted ? 0 : static_cast<int>(std::lround(g_popupVolLevel * 100.0f));
+            g_popupXamlVolText.Text(winrt::hstring(std::to_wstring(pct) + L"%"));
+            constexpr double pillW = 36.0;
+            constexpr double pillH = 20.0;
+            double trackLeft = controls::Canvas::GetLeft(g_popupXamlVolTrack);
+            double trackTop = controls::Canvas::GetTop(g_popupXamlVolTrack);
+            if (!std::isnan(trackLeft) && !std::isnan(trackTop)) {
+                double pillLeft = std::clamp(trackLeft + fillW - pillW * 0.5,
+                                             trackLeft,
+                                             std::max(trackLeft, trackLeft + trackW - pillW));
+                controls::Canvas::SetLeft(g_popupXamlVolPill, pillLeft);
+                controls::Canvas::SetTop(g_popupXamlVolPill, trackTop - pillH - 6.0);
+            }
+            g_popupXamlVolPill.Visibility(Visibility::Visible);
+        } else {
+            g_popupXamlVolPill.Visibility(Visibility::Collapsed);
         }
     }
 }
@@ -10343,6 +10367,8 @@ void ResetPopupXamlElementState() {
     g_popupXamlVolMuteHit = nullptr;
     g_popupXamlVolMaxHit = nullptr;
     g_popupXamlVolSliderHit = nullptr;
+    g_popupXamlVolPill = nullptr;
+    g_popupXamlVolText = nullptr;
     g_popupVolDragging = false;
     g_popupXamlVizHost = nullptr;
     for (auto& bar : g_popupXamlVizBars) bar = nullptr;
@@ -10980,6 +11006,24 @@ bool InitializePopupXamlHost(HWND hwnd) {
         volFill.Visibility(Visibility::Collapsed);
         playbackContent.Children().Append(volFill);
 
+        Border volPill;
+        volPill.Width(36.0);
+        volPill.Height(20.0);
+        volPill.CornerRadius({10.0, 10.0, 10.0, 10.0});
+        volPill.IsHitTestVisible(false);
+        volPill.Visibility(Visibility::Collapsed);
+        controls::Canvas::SetZIndex(volPill, 20);
+        TextBlock volText;
+        volText.FontFamily(mediax::FontFamily(L"Inter, Segoe UI Variable Text"));
+        volText.FontSize(10.5);
+        volText.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+        volText.HorizontalAlignment(HorizontalAlignment::Center);
+        volText.VerticalAlignment(VerticalAlignment::Center);
+        volText.TextAlignment(xaml::TextAlignment::Center);
+        volText.IsHitTestVisible(false);
+        volPill.Child(volText);
+        playbackContent.Children().Append(volPill);
+
         StackPanel vizHost;
         vizHost.Orientation(controls::Orientation::Horizontal);
         vizHost.HorizontalAlignment(HorizontalAlignment::Center);
@@ -11064,6 +11108,7 @@ bool InitializePopupXamlHost(HWND hwnd) {
         volSliderHit.PointerReleased([](auto const& sender, input::PointerRoutedEventArgs const& e) {
             if (!g_popupVolDragging) return;
             g_popupVolDragging = false;
+            SyncPopupVolumeVisuals();
             try {
                 if (auto el = sender.template try_as<UIElement>()) el.ReleasePointerCapture(e.Pointer());
                 e.Handled(true);
@@ -11071,6 +11116,7 @@ bool InitializePopupXamlHost(HWND hwnd) {
         });
         volSliderHit.PointerCanceled([](auto const& sender, input::PointerRoutedEventArgs const& e) {
             g_popupVolDragging = false;
+            SyncPopupVolumeVisuals();
             try {
                 if (auto el = sender.template try_as<UIElement>()) el.ReleasePointerCapture(e.Pointer());
             } catch (...) {}
@@ -11134,6 +11180,8 @@ bool InitializePopupXamlHost(HWND hwnd) {
         g_popupXamlVolMuteHit = volMuteHit;
         g_popupXamlVolMaxHit = volMaxHit;
         g_popupXamlVolSliderHit = volSliderHit;
+        g_popupXamlVolPill = volPill;
+        g_popupXamlVolText = volText;
         g_popupXamlVizHost = vizHost;
         g_popupXamlVizBars = vizBars;
         g_popupXamlProgressGlowMask = progressGlowMask;
@@ -12324,6 +12372,13 @@ void UpdatePopupXamlVisuals() {
         g_popupXamlVolFill.CornerRadius({trackRadius, trackRadius, trackRadius, trackRadius});
         g_popupXamlVolFill.Background(Brush(lightFg ? Color(0xF0, 0xFF, 0xFF, 0xFF) : Color(0xE0, 0x18, 0x18, 0x1B)));
         SetCanvasPositionIfChanged(g_popupXamlVolFill, trackLeft, trackTop, 0.001);
+        if (g_popupXamlVolPill && g_popupXamlVolText) {
+            g_popupXamlVolPill.Background(Brush(lightFg ? Color(0xD8, 0x18, 0x18, 0x1C) : Color(0xE6, 0xFF, 0xFF, 0xFF)));
+            g_popupXamlVolPill.BorderBrush(Brush(lightFg ? Color(0x38, 0xFF, 0xFF, 0xFF) : Color(0x28, 0x00, 0x00, 0x00)));
+            g_popupXamlVolPill.BorderThickness({1.0, 1.0, 1.0, 1.0});
+            g_popupXamlVolPill.Opacity(controlsOpacity);
+            g_popupXamlVolText.Foreground(Brush(lightFg ? Color(0xFF, 0xFF, 0xFF, 0xFF) : Color(0xFF, 0x18, 0x18, 0x1B)));
+        }
         SyncPopupVolumeVisuals();
 
         if (g_popupXamlVolMuteHit) {
@@ -17821,6 +17876,8 @@ void DestroyExpandedPopup() {
     g_popupXamlVolMuteHit = nullptr;
     g_popupXamlVolMaxHit = nullptr;
     g_popupXamlVolSliderHit = nullptr;
+    g_popupXamlVolPill = nullptr;
+    g_popupXamlVolText = nullptr;
     g_popupVolDragging = false;
     g_popupXamlVizHost = nullptr;
     for (auto& bar : g_popupXamlVizBars) bar = nullptr;
