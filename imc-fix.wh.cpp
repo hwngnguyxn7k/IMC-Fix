@@ -8,7 +8,7 @@
 // @license         MIT
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -luuid -luser32 -lgdi32 -lmsimg32 -lshlwapi -lwindowscodecs -ldwmapi -ld3d11 -ld2d1 -ldcomp -lcomctl32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -luuid -luser32 -lgdi32 -lmsimg32 -lshlwapi -lshell32 -lwindowscodecs -ldwmapi -ld3d11 -ld2d1 -ldcomp -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -320,6 +320,8 @@ extern "C" HRESULT __stdcall CreateDirect3D11DeviceFromDXGIDevice(
 
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <shellapi.h>
 #include <windhawk_utils.h>
 
 #ifdef GetCurrentTime
@@ -1319,8 +1321,231 @@ IMMDeviceEnumerator* g_audioEnumerator = nullptr;
 IMMDevice* g_audioDevice = nullptr;
 IAudioMeterInfo* g_audioMeter = nullptr;
 IAudioEndpointVolume* g_audioEndpointVol = nullptr;
+IAudioSessionManager2* g_audioSessionMgr = nullptr;
+
+std::wstring ToLowerCopy(std::wstring_view text) {
+    std::wstring out(text);
+    for (auto& ch : out) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+std::wstring CurrentMediaSourceId() {
+    std::lock_guard lock(g_mediaMutex);
+    return g_media.hasSession ? g_media.sourceAppUserModelId : std::wstring{};
+}
+
+struct SourceMatchTokens {
+    std::wstring lowerId;
+    std::wstring exeName;
+    std::wstring exeStem;
+    std::wstring pkgPrefix;
+    bool isAumid = false;
+};
+
+SourceMatchTokens ParseSourceTokens(std::wstring const& sourceId) {
+    SourceMatchTokens t;
+    t.lowerId = ToLowerCopy(sourceId);
+    auto bang = t.lowerId.find(L'!');
+    if (bang != std::wstring::npos) {
+        t.isAumid = true;
+        auto pkg = t.lowerId.substr(0, bang);
+        auto under = pkg.find(L'_');
+        t.pkgPrefix = (under != std::wstring::npos) ? pkg.substr(0, under) : pkg;
+    } else {
+        auto slash = t.lowerId.find_last_of(L"\\/");
+        t.exeName = (slash != std::wstring::npos) ? t.lowerId.substr(slash + 1) : t.lowerId;
+        t.exeStem = t.exeName;
+        if (t.exeStem.size() > 4 && t.exeStem.ends_with(L".exe")) {
+            t.exeStem.resize(t.exeStem.size() - 4);
+        }
+    }
+    return t;
+}
+
+bool ProcessMatchesSourceTokens(DWORD pid, SourceMatchTokens const& tokens) {
+    if (!pid || tokens.lowerId.empty()) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    bool matched = false;
+    if (tokens.isAumid) {
+        using GetAumidFn = LONG(WINAPI*)(HANDLE, UINT32*, PWSTR);
+        static auto pGetAumid = reinterpret_cast<GetAumidFn>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId"));
+        if (pGetAumid) {
+            wchar_t aumidBuf[256]{};
+            UINT32 len = ARRAYSIZE(aumidBuf);
+            if (pGetAumid(hProc, &len, aumidBuf) == ERROR_SUCCESS) {
+                std::wstring procAumid = ToLowerCopy(aumidBuf);
+                if (procAumid == tokens.lowerId ||
+                    (!tokens.pkgPrefix.empty() && procAumid.find(tokens.pkgPrefix) != std::wstring::npos)) {
+                    matched = true;
+                }
+            }
+        }
+    }
+    if (!matched) {
+        wchar_t pathBuf[MAX_PATH * 2]{};
+        DWORD pathLen = ARRAYSIZE(pathBuf);
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
+            std::wstring fullPath = ToLowerCopy(std::wstring_view(pathBuf, pathLen));
+            auto slash = fullPath.find_last_of(L"\\/");
+            std::wstring base = (slash != std::wstring::npos) ? fullPath.substr(slash + 1) : fullPath;
+            std::wstring stem = base;
+            if (stem.size() > 4 && stem.ends_with(L".exe")) stem.resize(stem.size() - 4);
+            if (!tokens.exeName.empty() && (base == tokens.exeName || stem == tokens.exeStem)) {
+                matched = true;
+            } else if (!tokens.pkgPrefix.empty() && fullPath.find(tokens.pkgPrefix) != std::wstring::npos) {
+                matched = true;
+            }
+        }
+    }
+    CloseHandle(hProc);
+    return matched;
+}
+
+std::wstring FindRunningExePathForTokens(SourceMatchTokens const& tokens) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::wstring result;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (ProcessMatchesSourceTokens(pe.th32ProcessID, tokens)) {
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (hProc) {
+                    wchar_t pathBuf[MAX_PATH * 2]{};
+                    DWORD len = ARRAYSIZE(pathBuf);
+                    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &len) && len > 0) {
+                        result.assign(pathBuf, len);
+                    }
+                    CloseHandle(hProc);
+                }
+                if (!result.empty()) break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return result;
+}
+
+void ActivateCurrentMediaPlayer() {
+    std::wstring sourceId = CurrentMediaSourceId();
+    if (sourceId.empty()) return;
+    SourceMatchTokens tokens = ParseSourceTokens(sourceId);
+
+    struct FindWindowCtx {
+        SourceMatchTokens const* tokens;
+        HWND visibleFound = nullptr;
+        HWND hiddenFound = nullptr;
+        long long hiddenBestArea = 0;
+    } ctx{&tokens, nullptr, nullptr, 0};
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindWindowCtx*>(lp);
+        if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOOLWINDOW) != 0) return TRUE;
+
+        bool visible = IsWindowVisible(hwnd) != FALSE;
+        RECT rc{};
+        GetWindowRect(hwnd, &rc);
+        long long w = rc.right - rc.left;
+        long long h = rc.bottom - rc.top;
+        long long area = (w > 0 && h > 0) ? (w * h) : 0;
+
+        if (!visible) {
+            // Skip tiny 0x0 helper/message windows; accept frameless main windows
+            // (Electron/Tauri/Rust/Qt) regardless of WS_CAPTION.
+            if (w < 200 || h < 150 || area <= c->hiddenBestArea) return TRUE;
+        }
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        bool matched = ProcessMatchesSourceTokens(pid, *c->tokens);
+        if (!matched && visible) {
+            wchar_t cls[64]{};
+            if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 &&
+                wcscmp(cls, L"ApplicationFrameWindow") == 0) {
+                struct ChildCtx {
+                    SourceMatchTokens const* tokens;
+                    bool matched = false;
+                } childCtx{c->tokens, false};
+                EnumChildWindows(hwnd, [](HWND child, LPARAM clp) -> BOOL {
+                    auto* cc = reinterpret_cast<ChildCtx*>(clp);
+                    DWORD cpid = 0;
+                    GetWindowThreadProcessId(child, &cpid);
+                    if (ProcessMatchesSourceTokens(cpid, *cc->tokens)) {
+                        cc->matched = true;
+                        return FALSE;
+                    }
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&childCtx));
+                matched = childCtx.matched;
+            }
+        }
+        if (matched) {
+            if (visible) {
+                c->visibleFound = hwnd;
+                return FALSE;
+            }
+            c->hiddenFound = hwnd;
+            c->hiddenBestArea = area;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.visibleFound) {
+        DWORD targetPid = 0;
+        GetWindowThreadProcessId(ctx.visibleFound, &targetPid);
+        if (targetPid) AllowSetForegroundWindow(targetPid);
+        if (IsIconic(ctx.visibleFound)) {
+            ShowWindow(ctx.visibleFound, SW_RESTORE);
+        }
+        SetForegroundWindow(ctx.visibleFound);
+        SwitchToThisWindow(ctx.visibleFound, TRUE);
+        BringWindowToTop(ctx.visibleFound);
+        return;
+    }
+
+    // When the app is hidden in the system tray, avoid force-showing its raw
+    // HWND directly (Electron/Tauri/WebView2 apps leave a blank frame unless
+    // their own single-instance activation wakes the renderer).
+    if (tokens.isAumid) {
+        std::wstring target = L"shell:AppsFolder\\" + sourceId;
+        ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    std::wstring exePath = FindRunningExePathForTokens(tokens);
+    if (!exePath.empty()) {
+        ShellExecuteW(nullptr, L"open", exePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+
+    if (ctx.hiddenFound) {
+        DWORD targetPid = 0;
+        GetWindowThreadProcessId(ctx.hiddenFound, &targetPid);
+        if (targetPid) AllowSetForegroundWindow(targetPid);
+        ShowWindow(ctx.hiddenFound, SW_SHOW);
+        if (IsIconic(ctx.hiddenFound)) {
+            ShowWindow(ctx.hiddenFound, SW_RESTORE);
+        }
+        SetForegroundWindow(ctx.hiddenFound);
+        SwitchToThisWindow(ctx.hiddenFound, TRUE);
+        BringWindowToTop(ctx.hiddenFound);
+        return;
+    }
+
+    ShellExecuteW(nullptr, L"open", sourceId.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
 
 void ReleaseAudioEndpoints() {
+    if (g_audioSessionMgr) { g_audioSessionMgr->Release(); g_audioSessionMgr = nullptr; }
     if (g_audioMeter) { g_audioMeter->Release(); g_audioMeter = nullptr; }
     if (g_audioEndpointVol) { g_audioEndpointVol->Release(); g_audioEndpointVol = nullptr; }
     if (g_audioDevice) { g_audioDevice->Release(); g_audioDevice = nullptr; }
@@ -1328,7 +1553,7 @@ void ReleaseAudioEndpoints() {
 }
 
 bool EnsureAudioEndpoints() {
-    if (g_audioMeter && g_audioEndpointVol) return true;
+    if (g_audioMeter && g_audioEndpointVol && g_audioSessionMgr) return true;
     ReleaseAudioEndpoints();
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator),
@@ -1345,7 +1570,67 @@ bool EnsureAudioEndpoints() {
                             reinterpret_cast<void**>(&g_audioMeter));
     g_audioDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
                             reinterpret_cast<void**>(&g_audioEndpointVol));
-    return g_audioMeter != nullptr || g_audioEndpointVol != nullptr;
+    g_audioDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                            reinterpret_cast<void**>(&g_audioSessionMgr));
+    return g_audioMeter != nullptr || g_audioEndpointVol != nullptr || g_audioSessionMgr != nullptr;
+}
+
+template <typename Fn>
+int ForEachPlayerAudioSession(Fn&& fn) {
+    std::wstring sourceId = CurrentMediaSourceId();
+    if (sourceId.empty()) return 0;
+    if (!g_audioSessionMgr && !EnsureAudioEndpoints()) return 0;
+    if (!g_audioSessionMgr) return 0;
+    IAudioSessionEnumerator* enumerator = nullptr;
+    if (FAILED(g_audioSessionMgr->GetSessionEnumerator(&enumerator)) || !enumerator) {
+        ReleaseAudioEndpoints();
+        if (!EnsureAudioEndpoints() || !g_audioSessionMgr) return 0;
+        if (FAILED(g_audioSessionMgr->GetSessionEnumerator(&enumerator)) || !enumerator) return 0;
+    }
+    SourceMatchTokens tokens = ParseSourceTokens(sourceId);
+    int count = 0;
+    int matched = 0;
+    if (SUCCEEDED(enumerator->GetCount(&count))) {
+        for (int i = 0; i < count; ++i) {
+            IAudioSessionControl* ctrl = nullptr;
+            if (FAILED(enumerator->GetSession(i, &ctrl)) || !ctrl) continue;
+            IAudioSessionControl2* ctrl2 = nullptr;
+            if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                               reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+                if (ctrl2->IsSystemSoundsSession() != S_OK) {
+                    DWORD pid = 0;
+                    ctrl2->GetProcessId(&pid);
+                    bool isMatch = ProcessMatchesSourceTokens(pid, tokens);
+                    if (!isMatch) {
+                        LPWSTR sessId = nullptr;
+                        if (SUCCEEDED(ctrl2->GetSessionIdentifier(&sessId)) && sessId) {
+                            std::wstring lowerSess = ToLowerCopy(sessId);
+                            CoTaskMemFree(sessId);
+                            if ((!tokens.exeName.empty() && lowerSess.find(tokens.exeName) != std::wstring::npos) ||
+                                (!tokens.pkgPrefix.empty() && lowerSess.find(tokens.pkgPrefix) != std::wstring::npos)) {
+                                isMatch = true;
+                            }
+                        }
+                    }
+                    if (isMatch) {
+                        ISimpleAudioVolume* simpleVol = nullptr;
+                        if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume),
+                                                           reinterpret_cast<void**>(&simpleVol))) && simpleVol) {
+                            AudioSessionState state = AudioSessionStateInactive;
+                            ctrl->GetState(&state);
+                            fn(simpleVol, state);
+                            simpleVol->Release();
+                            ++matched;
+                        }
+                    }
+                }
+                ctrl2->Release();
+            }
+            ctrl->Release();
+        }
+    }
+    enumerator->Release();
+    return matched;
 }
 
 float GetSystemAudioPeak() {
@@ -1362,6 +1647,28 @@ float GetSystemAudioPeak() {
 }
 
 bool GetSystemAudioVolume(float& vol, bool& muted) {
+    bool foundActive = false;
+    bool foundAny = false;
+    float bestVol = 1.0f;
+    bool bestMuted = false;
+    ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState state) {
+        float v = 1.0f;
+        BOOL m = FALSE;
+        if (SUCCEEDED(simpleVol->GetMasterVolume(&v)) && SUCCEEDED(simpleVol->GetMute(&m))) {
+            if (!foundAny || (state == AudioSessionStateActive && !foundActive)) {
+                bestVol = std::clamp(v, 0.0f, 1.0f);
+                bestMuted = (m != FALSE);
+                foundAny = true;
+                if (state == AudioSessionStateActive) foundActive = true;
+            }
+        }
+    });
+    if (foundAny) {
+        vol = bestVol;
+        muted = bestMuted;
+        return true;
+    }
+    // Fallback to system master volume when the player has no active audio session yet.
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return false;
     if (!g_audioEndpointVol) return false;
     BOOL m = FALSE;
@@ -1379,6 +1686,17 @@ bool GetSystemAudioVolume(float& vol, bool& muted) {
 
 void SetSystemAudioVolume(float vol) {
     vol = std::clamp(vol, 0.0f, 1.0f);
+    int matched = ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState) {
+        simpleVol->SetMasterVolume(vol, nullptr);
+        if (vol > 0.005f && g_popupVolMuted) {
+            simpleVol->SetMute(FALSE, nullptr);
+        }
+    });
+    if (matched > 0) {
+        if (vol > 0.005f && g_popupVolMuted) g_popupVolMuted = false;
+        g_popupVolLevel = vol;
+        return;
+    }
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return;
     if (!g_audioEndpointVol) return;
     if (FAILED(g_audioEndpointVol->SetMasterVolumeLevelScalar(vol, nullptr))) {
@@ -1395,6 +1713,27 @@ void SetSystemAudioVolume(float vol) {
 }
 
 void ToggleSystemAudioMute() {
+    bool foundAny = false;
+    bool foundActive = false;
+    bool curMuted = g_popupVolMuted;
+    ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState state) {
+        BOOL m = FALSE;
+        if (SUCCEEDED(simpleVol->GetMute(&m))) {
+            if (!foundAny || (state == AudioSessionStateActive && !foundActive)) {
+                curMuted = (m != FALSE);
+                foundAny = true;
+                if (state == AudioSessionStateActive) foundActive = true;
+            }
+        }
+    });
+    if (foundAny) {
+        BOOL nextMuted = curMuted ? FALSE : TRUE;
+        ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState) {
+            simpleVol->SetMute(nextMuted, nullptr);
+        });
+        g_popupVolMuted = (nextMuted != FALSE);
+        return;
+    }
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return;
     if (!g_audioEndpointVol) return;
     BOOL m = FALSE;
@@ -3864,16 +4203,6 @@ void UpdateMediaFilterSnapshot(Settings const& settings) {
     std::lock_guard lock(g_mediaFilterMutex);
     g_mediaFilterModeSnapshot = settings.mediaSourceFilter;
     g_mediaFilterCustomAppsSnapshot = settings.customMusicApps;
-}
-
-std::wstring ToLowerCopy(std::wstring_view text) {
-    std::wstring out(text);
-    for (auto& ch : out) {
-        if (ch >= L'A' && ch <= L'Z') {
-            ch = static_cast<wchar_t>(ch - L'A' + L'a');
-        }
-    }
-    return out;
 }
 
 bool MatchesMusicAppSource(std::wstring const& sourceId, std::wstring const& customApps) {
@@ -8632,11 +8961,6 @@ double PopupButtonLeft(int index) {
     return g_settings.compact ? 54.0 * static_cast<double>(index) : 56.0 * static_cast<double>(index);
 }
 
-mediax::Brush PopupButtonHoverBrush(bool dark) {
-    return Brush(dark ? Color(0x26, 0xFF, 0xFF, 0xFF)
-                      : Color(0x18, 0x00, 0x00, 0x00));
-}
-
 winrt::Windows::UI::Color PopupBrightThemeTint(double minimumBrightness) {
     // Buttons retain the light palette even when text uses the dark palette.
     return PopupReadableThemeColor(std::max(0.0,minimumBrightness-0.74),true);
@@ -9393,6 +9717,7 @@ void InitializePopupCompositionShadow();
 void ApplyPopupDynamicAccentVisuals();
 void UpdatePopupSeekPreview(double ratio);
 void EndPopupSeek(bool commit);
+void BeginCloseExpandedPopup();
 
 void ApplyPopupXamlTheme(bool force = false) {
     if (!g_popupXamlBackdrop) {
@@ -10325,6 +10650,15 @@ bool InitializePopupXamlHost(HWND hwnd) {
         Border artPointerRim;artPointerRim.IsHitTestVisible(false);artPointerRim.BorderThickness({1.1,1.1,1.1,1.1});artPointerRim.Opacity(0);
         g_popupXamlArtPointerRim=artPointerRim;
         artFrame.Child(artHost);
+        auto onOpenPlayerPressed = [](auto const&, input::PointerRoutedEventArgs const& e) {
+            try {
+                if (PopupProgress() < 0.75) return;
+                ActivateCurrentMediaPlayer();
+                BeginCloseExpandedPopup();
+                e.Handled(true);
+            } catch (...) {}
+        };
+        artFrame.PointerPressed(onOpenPlayerPressed);
         Grid artBreath;artBreath.IsHitTestVisible(false);artBreath.Opacity(0);
         canvas.Children().Append(artBreath);g_popupXamlArtBreath=artBreath;
         canvas.Children().Append(artFrame);
@@ -10389,7 +10723,9 @@ bool InitializePopupXamlHost(HWND hwnd) {
         playbackContent.Children().Append(outgoingArtistHost);
 
         Grid titleHost;
-        titleHost.IsHitTestVisible(false);
+        titleHost.Background(Brush(Color(0, 0, 0, 0)));
+        titleHost.IsHitTestVisible(true);
+        titleHost.PointerPressed(onOpenPlayerPressed);
         titleHost.UseLayoutRounding(false);
         TextBlock title;
         title.UseLayoutRounding(false);
@@ -10407,7 +10743,9 @@ bool InitializePopupXamlHost(HWND hwnd) {
         playbackContent.Children().Append(titleHost);
 
         Grid artistHost;
-        artistHost.IsHitTestVisible(false);
+        artistHost.Background(Brush(Color(0, 0, 0, 0)));
+        artistHost.IsHitTestVisible(true);
+        artistHost.PointerPressed(onOpenPlayerPressed);
         artistHost.UseLayoutRounding(false);
         TextBlock artist;
         artist.UseLayoutRounding(false);
@@ -13237,6 +13575,12 @@ bool StartPopupOverlayWgcBackdrop(
     PopupOverlayWgcRenderParameters const& renderParameters);
 bool SetPopupWindowCaptureExclusion(HWND hwnd, bool exclude);
 bool SetExpandedPopupCaptureExclusion(bool exclude);
+std::atomic_bool g_popupCaptureFreeze{false};
+std::chrono::steady_clock::time_point g_popupCaptureFreezeUntil{};
+HHOOK g_popupCaptureKeyHook = nullptr;
+void UpdatePopupCaptureFreeze();
+void InstallPopupCaptureKeyHook();
+void UninstallPopupCaptureKeyHook();
 void ClearPopupBackdropOverlayHandoffCache();
 bool ClearPopupBackdropOverlayLayeredSurface(HWND hwnd);
 
@@ -13984,6 +14328,7 @@ void StopPopupXamlRenderLoop() {
 }
 
 void FinishCloseExpandedPopup(HWND hwnd) {
+    UninstallPopupCaptureKeyHook();
     g_popupOpeningFramesPending=0;
     RestoreDockEdgeReservation();
 
@@ -14254,10 +14599,12 @@ LRESULT CALLBACK ExpandedPopupWndProc(HWND hwnd, UINT message, WPARAM wParam, LP
             if (wParam != kPopupTimerId) {
                 return DefWindowProcW(hwnd, message, wParam, lParam);
             }
+            UpdatePopupCaptureFreeze();
             unsigned buttons = PopupPointerButtons();
             unsigned pressed = buttons & ~g_popupOutsideButtons;
             g_popupOutsideButtons = buttons;
-            if (pressed && !g_popupSeekDragging) {
+            if (pressed && !g_popupSeekDragging &&
+                !g_popupCaptureFreeze.load(std::memory_order_acquire)) {
                 POINT cursor{};
                 if (GetCursorPos(&cursor)) HandlePopupOutsidePointerDown(hwnd, cursor);
             }
@@ -15501,7 +15848,8 @@ winrt::com_ptr<ID2D1Image> DitherRealtimeBlur(ID2D1DeviceContext* context,ID2D1I
 void RenderPopupOverlayWgcFrameLocked(
     capture::Direct3D11CaptureFrame const& frame) {
     ++g_popupOverlayWgcFrameCount;
-    if (!g_popupOverlayWgcRunning || (!frame && !g_popupOverlayWgcCaptureBitmapValid) ||
+    if (g_popupCaptureFreeze.load(std::memory_order_acquire) ||
+        !g_popupOverlayWgcRunning || (!frame && !g_popupOverlayWgcCaptureBitmapValid) ||
         !g_popupOverlayWgcD2dContext ||
         !g_popupOverlayWgcSwapChain ||
         !g_popupOverlayWgcSwapChainTargetBitmap) {
@@ -16368,6 +16716,58 @@ bool SetExpandedPopupCaptureExclusion(bool exclude) {
     return changed;
 }
 
+void TriggerPopupCaptureFreeze() {
+    g_popupCaptureFreeze.store(true, std::memory_order_release);
+    g_popupCaptureFreezeUntil =
+        std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    SetExpandedPopupCaptureExclusion(false);
+    SetPopupWindowCaptureExclusion(g_popupBackdropOverlay, false);
+}
+
+void UpdatePopupCaptureFreeze() {
+    if (!g_popupCaptureFreeze.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (std::chrono::steady_clock::now() < g_popupCaptureFreezeUntil) {
+        return;
+    }
+    bool exclude = UseOverlayPopupBackdropMaterial();
+    SetExpandedPopupCaptureExclusion(exclude);
+    SetPopupWindowCaptureExclusion(g_popupBackdropOverlay, exclude);
+    g_popupCaptureFreeze.store(false, std::memory_order_release);
+}
+
+LRESULT CALLBACK PopupCaptureKeyHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) &&
+        lParam && g_expandedPopup && IsWindowVisible(g_expandedPopup)) {
+        auto const* kb = reinterpret_cast<KBDLLHOOKSTRUCT const*>(lParam);
+        bool isPrintScreen = kb->vkCode == VK_SNAPSHOT;
+        bool isSnipShortcut = kb->vkCode == 'S' &&
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 &&
+            ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+             (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+        if (isPrintScreen || isSnipShortcut) {
+            TriggerPopupCaptureFreeze();
+        }
+    }
+    return CallNextHookEx(g_popupCaptureKeyHook, nCode, wParam, lParam);
+}
+
+void InstallPopupCaptureKeyHook() {
+    if (!g_popupCaptureKeyHook) {
+        g_popupCaptureKeyHook = SetWindowsHookExW(
+            WH_KEYBOARD_LL, PopupCaptureKeyHookProc, nullptr, 0);
+    }
+}
+
+void UninstallPopupCaptureKeyHook() {
+    if (g_popupCaptureKeyHook) {
+        UnhookWindowsHookEx(g_popupCaptureKeyHook);
+        g_popupCaptureKeyHook = nullptr;
+    }
+    g_popupCaptureFreeze.store(false, std::memory_order_release);
+}
+
 
 bool ClearPopupBackdropOverlayLayeredSurface(HWND hwnd) {
     if (!hwnd) {
@@ -17106,8 +17506,10 @@ void UpdatePopupBackdropOverlayWindow() {
     renderParameters.liquidRimAlpha =
         IsDarkModeApprox() ? 0.38f : 0.52f;
 
-    SetExpandedPopupCaptureExclusion(true);
-    SetPopupWindowCaptureExclusion(g_popupBackdropOverlay, true);
+    if (!g_popupCaptureFreeze.load(std::memory_order_acquire)) {
+        SetExpandedPopupCaptureExclusion(true);
+        SetPopupWindowCaptureExclusion(g_popupBackdropOverlay, true);
+    }
 
     UINT overlayPosFlags = SWP_NOACTIVATE | SWP_NOCOPYBITS |
                            SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
@@ -17413,7 +17815,8 @@ void ShowExpandedPopup() {
     if (g_popupOpeningFramesPending > 0 && g_popupXamlCanvas) {
         g_popupXamlCanvas.Opacity(0.0);
     }
-    SetExpandedPopupCaptureExclusion(true);
+    SetExpandedPopupCaptureExclusion(UseOverlayPopupBackdropMaterial());
+    InstallPopupCaptureKeyHook();
     ShowWindow(g_expandedPopup, SW_SHOW);
     if (!g_popupOpeningFramesPending) {
         SetCompactIslandSuppressed(true);
@@ -17429,6 +17832,7 @@ void ShowExpandedPopup() {
 }
 
 void DestroyExpandedPopup() {
+    UninstallPopupCaptureKeyHook();
     g_popupButtonLensCaches.reset();
     g_popupArtBreathCache.reset();
     g_popupPointerLightCaches.reset();
@@ -22927,6 +23331,7 @@ void UpdatePlayerContents() {
 }
 
 void RemoveIslandOsResourcesNoexcept() noexcept {
+    UninstallPopupCaptureKeyHook();
     g_islandPointerHandlers = {};
     StopFullscreenLocationWatch();
     if (g_taskbarForegroundHook) {
