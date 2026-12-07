@@ -6,7 +6,7 @@
 
 A refined, performance-tuned fork of **Island Media Controls** (originally by [usho](https://github.com/usho-lear)) for [Windhawk](https://windhawk.net/).
 
-Brings a Dynamic Island-style media hub directly to the Windows 11 taskbar with active track info, artwork, live WASAPI audio visualizers, per-app volume control, and an expandable glass player.
+Brings a Dynamic Island-style media hub directly to the Windows 11 taskbar with active track info, artwork, live WASAPI audio visualizers, system volume control, and an expandable glass player.
 
 ---
 
@@ -23,7 +23,7 @@ Brings a Dynamic Island-style media hub directly to the Windows 11 taskbar with 
 
 ### Usability & Controls
 - **Click-to-open player:** Click the album artwork, track title, or artist name in the expanded popup to immediately bring the active media player to the foreground — including apps minimized to the system tray (Win32, Electron/Tauri, and Store/UWP).
-- **Per-app volume control:** Adjusts the active player's own Windows audio mixer session (`IAudioSessionManager2` / `ISimpleAudioVolume`) with mute/unmute toggle and automatic fallback to system volume when no session is active.
+- **Live-synced system volume control:** Mute/unmute toggle and smooth volume slider synced with Windows master volume via `IAudioEndpointVolume`.
 - **Screenshot-friendly glass backdrop:** Automatically freezes the live WGC glass frame and temporarily lifts `WDA_EXCLUDEFROMCAPTURE` when pressing `PrtScr` / `Fn+PrtScr` or `Win+Shift+S`, so the popup stays visible in screenshots without visual feedback loops.
 - **Media source filter:** Prioritize or isolate dedicated music apps (built-in support for Spotify, Apple Music, `ytm-rs`, YouTube Music, Tidal, MusicBee, foobar2000, Cider, Zing MP3, etc., plus custom app names) so browser videos don't hijack the island.
 

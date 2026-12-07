@@ -320,7 +320,6 @@ extern "C" HRESULT __stdcall CreateDirect3D11DeviceFromDXGIDevice(
 
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
-#include <audiopolicy.h>
 #include <shellapi.h>
 #include <windhawk_utils.h>
 
@@ -1321,7 +1320,6 @@ IMMDeviceEnumerator* g_audioEnumerator = nullptr;
 IMMDevice* g_audioDevice = nullptr;
 IAudioMeterInfo* g_audioMeter = nullptr;
 IAudioEndpointVolume* g_audioEndpointVol = nullptr;
-IAudioSessionManager2* g_audioSessionMgr = nullptr;
 
 std::wstring ToLowerCopy(std::wstring_view text) {
     std::wstring out(text);
@@ -1545,7 +1543,6 @@ void ActivateCurrentMediaPlayer() {
 }
 
 void ReleaseAudioEndpoints() {
-    if (g_audioSessionMgr) { g_audioSessionMgr->Release(); g_audioSessionMgr = nullptr; }
     if (g_audioMeter) { g_audioMeter->Release(); g_audioMeter = nullptr; }
     if (g_audioEndpointVol) { g_audioEndpointVol->Release(); g_audioEndpointVol = nullptr; }
     if (g_audioDevice) { g_audioDevice->Release(); g_audioDevice = nullptr; }
@@ -1553,7 +1550,7 @@ void ReleaseAudioEndpoints() {
 }
 
 bool EnsureAudioEndpoints() {
-    if (g_audioMeter && g_audioEndpointVol && g_audioSessionMgr) return true;
+    if (g_audioMeter && g_audioEndpointVol) return true;
     ReleaseAudioEndpoints();
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator),
@@ -1570,67 +1567,7 @@ bool EnsureAudioEndpoints() {
                             reinterpret_cast<void**>(&g_audioMeter));
     g_audioDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
                             reinterpret_cast<void**>(&g_audioEndpointVol));
-    g_audioDevice->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
-                            reinterpret_cast<void**>(&g_audioSessionMgr));
-    return g_audioMeter != nullptr || g_audioEndpointVol != nullptr || g_audioSessionMgr != nullptr;
-}
-
-template <typename Fn>
-int ForEachPlayerAudioSession(Fn&& fn) {
-    std::wstring sourceId = CurrentMediaSourceId();
-    if (sourceId.empty()) return 0;
-    if (!g_audioSessionMgr && !EnsureAudioEndpoints()) return 0;
-    if (!g_audioSessionMgr) return 0;
-    IAudioSessionEnumerator* enumerator = nullptr;
-    if (FAILED(g_audioSessionMgr->GetSessionEnumerator(&enumerator)) || !enumerator) {
-        ReleaseAudioEndpoints();
-        if (!EnsureAudioEndpoints() || !g_audioSessionMgr) return 0;
-        if (FAILED(g_audioSessionMgr->GetSessionEnumerator(&enumerator)) || !enumerator) return 0;
-    }
-    SourceMatchTokens tokens = ParseSourceTokens(sourceId);
-    int count = 0;
-    int matched = 0;
-    if (SUCCEEDED(enumerator->GetCount(&count))) {
-        for (int i = 0; i < count; ++i) {
-            IAudioSessionControl* ctrl = nullptr;
-            if (FAILED(enumerator->GetSession(i, &ctrl)) || !ctrl) continue;
-            IAudioSessionControl2* ctrl2 = nullptr;
-            if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2),
-                                               reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
-                if (ctrl2->IsSystemSoundsSession() != S_OK) {
-                    DWORD pid = 0;
-                    ctrl2->GetProcessId(&pid);
-                    bool isMatch = ProcessMatchesSourceTokens(pid, tokens);
-                    if (!isMatch) {
-                        LPWSTR sessId = nullptr;
-                        if (SUCCEEDED(ctrl2->GetSessionIdentifier(&sessId)) && sessId) {
-                            std::wstring lowerSess = ToLowerCopy(sessId);
-                            CoTaskMemFree(sessId);
-                            if ((!tokens.exeName.empty() && lowerSess.find(tokens.exeName) != std::wstring::npos) ||
-                                (!tokens.pkgPrefix.empty() && lowerSess.find(tokens.pkgPrefix) != std::wstring::npos)) {
-                                isMatch = true;
-                            }
-                        }
-                    }
-                    if (isMatch) {
-                        ISimpleAudioVolume* simpleVol = nullptr;
-                        if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                                           reinterpret_cast<void**>(&simpleVol))) && simpleVol) {
-                            AudioSessionState state = AudioSessionStateInactive;
-                            ctrl->GetState(&state);
-                            fn(simpleVol, state);
-                            simpleVol->Release();
-                            ++matched;
-                        }
-                    }
-                }
-                ctrl2->Release();
-            }
-            ctrl->Release();
-        }
-    }
-    enumerator->Release();
-    return matched;
+    return g_audioMeter != nullptr || g_audioEndpointVol != nullptr;
 }
 
 float GetSystemAudioPeak() {
@@ -1647,28 +1584,6 @@ float GetSystemAudioPeak() {
 }
 
 bool GetSystemAudioVolume(float& vol, bool& muted) {
-    bool foundActive = false;
-    bool foundAny = false;
-    float bestVol = 1.0f;
-    bool bestMuted = false;
-    ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState state) {
-        float v = 1.0f;
-        BOOL m = FALSE;
-        if (SUCCEEDED(simpleVol->GetMasterVolume(&v)) && SUCCEEDED(simpleVol->GetMute(&m))) {
-            if (!foundAny || (state == AudioSessionStateActive && !foundActive)) {
-                bestVol = std::clamp(v, 0.0f, 1.0f);
-                bestMuted = (m != FALSE);
-                foundAny = true;
-                if (state == AudioSessionStateActive) foundActive = true;
-            }
-        }
-    });
-    if (foundAny) {
-        vol = bestVol;
-        muted = bestMuted;
-        return true;
-    }
-    // Fallback to system master volume when the player has no active audio session yet.
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return false;
     if (!g_audioEndpointVol) return false;
     BOOL m = FALSE;
@@ -1686,17 +1601,6 @@ bool GetSystemAudioVolume(float& vol, bool& muted) {
 
 void SetSystemAudioVolume(float vol) {
     vol = std::clamp(vol, 0.0f, 1.0f);
-    int matched = ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState) {
-        simpleVol->SetMasterVolume(vol, nullptr);
-        if (vol > 0.005f && g_popupVolMuted) {
-            simpleVol->SetMute(FALSE, nullptr);
-        }
-    });
-    if (matched > 0) {
-        if (vol > 0.005f && g_popupVolMuted) g_popupVolMuted = false;
-        g_popupVolLevel = vol;
-        return;
-    }
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return;
     if (!g_audioEndpointVol) return;
     if (FAILED(g_audioEndpointVol->SetMasterVolumeLevelScalar(vol, nullptr))) {
@@ -1713,27 +1617,6 @@ void SetSystemAudioVolume(float vol) {
 }
 
 void ToggleSystemAudioMute() {
-    bool foundAny = false;
-    bool foundActive = false;
-    bool curMuted = g_popupVolMuted;
-    ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState state) {
-        BOOL m = FALSE;
-        if (SUCCEEDED(simpleVol->GetMute(&m))) {
-            if (!foundAny || (state == AudioSessionStateActive && !foundActive)) {
-                curMuted = (m != FALSE);
-                foundAny = true;
-                if (state == AudioSessionStateActive) foundActive = true;
-            }
-        }
-    });
-    if (foundAny) {
-        BOOL nextMuted = curMuted ? FALSE : TRUE;
-        ForEachPlayerAudioSession([&](ISimpleAudioVolume* simpleVol, AudioSessionState) {
-            simpleVol->SetMute(nextMuted, nullptr);
-        });
-        g_popupVolMuted = (nextMuted != FALSE);
-        return;
-    }
     if (!g_audioEndpointVol && !EnsureAudioEndpoints()) return;
     if (!g_audioEndpointVol) return;
     BOOL m = FALSE;
