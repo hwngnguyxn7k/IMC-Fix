@@ -4112,6 +4112,23 @@ void UpdateMediaFilterSnapshot(Settings const& settings) {
     g_mediaFilterCustomAppsSnapshot = settings.customMusicApps;
 }
 
+bool LooksLikeVideoAppSource(std::wstring const& sourceId) {
+    if (sourceId.empty()) return false;
+    std::wstring lower = ToLowerCopy(sourceId);
+    static constexpr std::wstring_view kVideoApps[] = {
+        L"vlc", L"mpv", L"potplayer", L"mpc-hc", L"mpc-be", L"mpc-qt",
+        L"kmplayer", L"gomplayer", L"kodi", L"wmplayer", L"zunevideo",
+        L"video.ui", L"netflix", L"primevideo", L"disney", L"stremio",
+        L"screenbox", L"smplayer"
+    };
+    for (auto token : kVideoApps) {
+        if (lower.find(token) != std::wstring::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MatchesMusicAppSource(std::wstring const& sourceId, std::wstring const& customApps) {
     if (sourceId.empty()) return false;
     std::wstring lower = ToLowerCopy(sourceId);
@@ -4188,26 +4205,20 @@ gsm::GlobalSystemMediaTransportControlsSession SelectBestSession(
             } catch (...) {}
 
             bool isPlaying = false;
-            bool isVideoType = false;
-            bool isMusicType = false;
             try {
                 auto playbackInfo = session.GetPlaybackInfo();
                 if (playbackInfo) {
                     isPlaying =
                         playbackInfo.PlaybackStatus() ==
                         gsm::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-                    if (auto ptype = playbackInfo.PlaybackType()) {
-                        auto typeVal = ptype.Value();
-                        isVideoType = (typeVal == winrt::Windows::Media::MediaPlaybackType::Video);
-                        isMusicType = (typeVal == winrt::Windows::Media::MediaPlaybackType::Music);
-                    }
                 }
             } catch (...) {
             }
 
             bool isBrowser = LooksLikeBrowserMediaSource(sourceId);
-            bool isMusicSession = !isVideoType &&
-                (MatchesMusicAppSource(sourceId, customApps) || (isMusicType && !isBrowser));
+            bool isVideoApp = LooksLikeVideoAppSource(sourceId);
+            bool isMusicSession = MatchesMusicAppSource(sourceId, customApps) ||
+                (!sourceId.empty() && !isBrowser && !isVideoApp);
 
             if (musicOnly && !isMusicSession) {
                 continue;
@@ -4238,7 +4249,7 @@ gsm::GlobalSystemMediaTransportControlsSession SelectBestSession(
             if (prioritizeMusic) {
                 if (isMusicSession) {
                     score += isPlaying ? 16 : 8;
-                } else if (isVideoType) {
+                } else if (isVideoApp) {
                     score -= 8;
                 }
             }
